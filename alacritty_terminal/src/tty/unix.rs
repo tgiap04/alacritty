@@ -315,10 +315,10 @@ pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd
     // Prepare signal handling before spawning child.
     let (signals, sig_id) = {
         let (sender, recv) = UnixStream::pair()?;
+        recv.set_nonblocking(true)?;
 
         // Register the recv end of the pipe for SIGCHLD.
         let sig_id = signal_pipe::register(sigconsts::SIGCHLD, sender)?;
-        recv.set_nonblocking(true)?;
         (recv, sig_id)
     };
 
@@ -332,14 +332,21 @@ pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd
 
             Ok(Pty { child, file: File::from(master), signals, sig_id })
         },
-        Err(err) => Err(Error::new(
-            err.kind(),
-            format!(
-                "Failed to spawn command '{}': {}",
-                builder.get_program().to_string_lossy(),
-                err
-            ),
-        )),
+        Err(err) => {
+            // `signals` is dropped with this error. Left registered, the
+            // handler would write to a closed socket on every later SIGCHLD in
+            // the process, and that failed write overwrites `errno` of whichever
+            // thread the signal interrupts.
+            unregister_signal(sig_id);
+            Err(Error::new(
+                err.kind(),
+                format!(
+                    "Failed to spawn command '{}': {}",
+                    builder.get_program().to_string_lossy(),
+                    err
+                ),
+            ))
+        },
     }
 }
 
@@ -482,4 +489,31 @@ unsafe fn set_nonblocking(fd: c_int) {
 fn test_get_pw_entry() {
     let mut buf: [i8; 1024] = [0; 1024];
     let _pw = get_pw_entry(&mut buf).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+    use crate::tty::Shell;
+
+    #[test]
+    fn a_failed_spawn_leaves_no_sigchld_handler_behind() {
+        let options = Options {
+            shell: Some(Shell::new("/nonexistent/alacritty-test-program".into(), Vec::new())),
+            ..Options::default()
+        };
+        let window_size =
+            WindowSize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
+        assert!(new(&options, window_size, 0).is_err());
+
+        // A handler left behind writes to a socket whose reader is gone, and
+        // the failed write overwrites `errno` of the thread it interrupts.
+        unsafe {
+            libc::close(-1);
+            assert_eq!(libc::raise(libc::SIGCHLD), 0);
+        }
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+    }
 }
