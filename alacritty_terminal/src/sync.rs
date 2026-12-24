@@ -42,6 +42,12 @@ impl<T> FairMutex<T> {
         self.data.lock()
     }
 
+    /// Whether someone holds a lease, or is waiting in `lock`.
+    #[cfg(test)]
+    pub(crate) fn is_leased(&self) -> bool {
+        self.next.try_lock().is_none()
+    }
+
     /// Unfairly try to lock the mutex.
     pub fn try_lock_unfair(&self) -> Option<MutexGuard<'_, T>> {
         self.data.try_lock()

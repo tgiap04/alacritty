@@ -29,6 +29,24 @@ const MAX_LOCKED_READ: usize = u16::MAX as usize;
 /// Observer of the raw bytes read from the PTY, see [`EventLoop::set_output_tap`].
 pub type OutputTap = Box<dyn FnMut(&[u8]) + Send>;
 
+/// Rewrites the bytes read from the PTY before they are parsed, see
+/// [`EventLoop::set_output_filter`].
+pub trait OutputFilter<T>: Send {
+    /// Append to `output` what the parser is to be handed in place of `bytes`.
+    ///
+    /// Called with every byte read, in order and exactly once, and never with the [`Term`]
+    /// locked, so slow work belongs here.
+    fn filter(&mut self, bytes: &[u8], output: &mut Vec<u8>);
+
+    /// Called with the [`Term`] locked once the parser was handed everything
+    /// [`Self::filter`] appended.
+    ///
+    /// `held_back` is how many of the last bytes the parser is holding back for a synchronized
+    /// update. Returns whether the terminal changed though the parser was handed nothing, so
+    /// that a redraw is still due.
+    fn parsed(&mut self, terminal: &mut Term<T>, held_back: usize) -> bool;
+}
+
 /// Messages that may be sent to the `EventLoop`.
 #[derive(Debug)]
 pub enum Msg {
@@ -56,6 +74,7 @@ pub struct EventLoop<T: tty::EventedPty, U: EventListener> {
     drain_on_exit: bool,
     ref_test: bool,
     output_tap: Option<OutputTap>,
+    output_filter: Option<Box<dyn OutputFilter<U>>>,
 }
 
 impl<T, U> EventLoop<T, U>
@@ -83,6 +102,7 @@ where
             drain_on_exit,
             ref_test,
             output_tap: None,
+            output_filter: None,
         })
     }
 
@@ -93,6 +113,13 @@ where
     /// so far. It must be fast and must not lock the terminal.
     pub fn set_output_tap(&mut self, tap: Option<OutputTap>) {
         self.output_tap = tap;
+    }
+
+    /// Rewrite the bytes read from the PTY before they are parsed.
+    ///
+    /// The tap and the ref test recording still see the bytes as they were read.
+    pub fn set_output_filter(&mut self, filter: Option<Box<dyn OutputFilter<U>>>) {
+        self.output_filter = filter;
     }
 
     pub fn channel(&self) -> EventLoopSender {
@@ -127,8 +154,15 @@ where
         let mut unprocessed = 0;
         let mut processed = 0;
 
+        // With an output filter: how much of the unprocessed bytes it was shown, what it made
+        // of them, how many bytes the parser was handed, and whether it asked for a redraw.
+        let mut shown = 0;
+        let mut filtered = Vec::new();
+        let mut parsed = 0;
+        let mut filter_changed = false;
+
         // Reserve the next terminal lock for PTY reading.
-        let _terminal_lease = Some(self.terminal.lease());
+        let mut terminal_lease = Some(self.terminal.lease());
         let mut terminal = None;
 
         loop {
@@ -148,9 +182,23 @@ where
                 },
             }
 
+            // Show the filter what is new before the terminal is locked for it. The lease is
+            // given up meanwhile: it keeps `lock` callers waiting as surely as the lock does,
+            // and a filter may take as long as decoding a picture.
+            if let Some(filter) = &mut self.output_filter {
+                if shown < unprocessed {
+                    terminal_lease = None;
+                    filter.filter(&buf[shown..unprocessed], &mut filtered);
+                    shown = unprocessed;
+                }
+            }
+            if terminal_lease.is_none() {
+                terminal_lease = Some(self.terminal.lease());
+            }
+
             // Attempt to lock the terminal.
-            let terminal = match &mut terminal {
-                Some(terminal) => terminal,
+            let locked = match &mut terminal {
+                Some(locked) => locked,
                 None => terminal.insert(match self.terminal.try_lock_unfair() {
                     // Force block if we are at the buffer size limit.
                     None if unprocessed >= READ_BUFFER_SIZE => self.terminal.lock_unfair(),
@@ -169,11 +217,23 @@ where
             }
 
             // Parse the incoming bytes.
-            state.parser.advance(&mut **terminal, &buf[..unprocessed]);
+            match &mut self.output_filter {
+                Some(filter) => {
+                    state.parser.advance(&mut **locked, &filtered);
+                    parsed += filtered.len();
+                    filtered.clear();
+                    shown = 0;
+                    filter_changed |= filter.parsed(&mut **locked, state.parser.sync_bytes_count());
+                },
+                None => {
+                    state.parser.advance(&mut **locked, &buf[..unprocessed]);
+                    parsed += unprocessed;
+                },
+            }
 
             // The parser is invisible to `Term`, so publish its sync state before the lock is
             // released.
-            terminal.set_sync_pending(state.in_synchronized_update());
+            locked.set_sync_pending(state.in_synchronized_update());
 
             processed += unprocessed;
             unprocessed = 0;
@@ -182,10 +242,15 @@ where
             if processed >= MAX_LOCKED_READ {
                 break;
             }
+
+            // The filter is never shown bytes with the terminal locked.
+            if self.output_filter.is_some() {
+                terminal = None;
+            }
         }
 
-        // Queue terminal redraw unless all processed bytes were synchronized.
-        if state.parser.sync_bytes_count() < processed && processed > 0 {
+        // Queue terminal redraw unless all parsed bytes were synchronized.
+        if (state.parser.sync_bytes_count() < parsed && parsed > 0) || filter_changed {
             self.event_proxy.send_event(Event::Wakeup);
         }
 
@@ -196,6 +261,10 @@ where
     fn expire_synchronized_update(&mut self, state: &mut State) {
         let mut terminal = self.terminal.lock();
         state.parser.stop_sync(&mut *terminal);
+        // The caller queues a redraw whatever the filter answers.
+        if let Some(filter) = &mut self.output_filter {
+            filter.parsed(&mut *terminal, state.parser.sync_bytes_count());
+        }
         terminal.set_sync_pending(state.in_synchronized_update());
     }
 
@@ -538,11 +607,15 @@ mod tests {
     struct FakePty {
         chunks: VecDeque<Vec<u8>>,
         sink: io::Sink,
+        on_exhausted: Option<Box<dyn FnOnce() + Send>>,
     }
 
     impl io::Read for FakePty {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let Some(chunk) = self.chunks.pop_front() else {
+                if let Some(on_exhausted) = self.on_exhausted.take() {
+                    on_exhausted();
+                }
                 return Ok(0);
             };
             buf[..chunk.len()].copy_from_slice(&chunk);
@@ -593,16 +666,25 @@ mod tests {
     fn event_loop(
         chunks: &[&[u8]],
     ) -> (EventLoop<FakePty, VoidListener>, Arc<FairMutex<Term<VoidListener>>>) {
+        event_loop_for(chunks, VoidListener, VoidListener)
+    }
+
+    fn event_loop_for<U: EventListener + Send + 'static>(
+        chunks: &[&[u8]],
+        term_listener: U,
+        loop_listener: U,
+    ) -> (EventLoop<FakePty, U>, Arc<FairMutex<Term<U>>>) {
         let terminal = Arc::new(FairMutex::new(Term::new(
             Config::default(),
             &TermSize::new(80, 24),
-            VoidListener,
+            term_listener,
         )));
         let pty = FakePty {
             chunks: chunks.iter().map(|chunk| chunk.to_vec()).collect(),
             sink: io::sink(),
+            on_exhausted: None,
         };
-        let event_loop = EventLoop::new(terminal.clone(), VoidListener, pty, false, false)
+        let event_loop = EventLoop::new(terminal.clone(), loop_listener, pty, false, false)
             .expect("create event loop");
         (event_loop, terminal)
     }
@@ -771,5 +853,177 @@ mod tests {
         event_loop.pty.chunks.push_back(b"\x0f".to_vec());
         read_pending_chunks(&mut event_loop, &mut state);
         assert_eq!(terminal.lock().active_charset(), CharsetIndex::G0);
+    }
+
+    /// What a [`HashDropper`] was shown and told.
+    #[derive(Default)]
+    struct Seen {
+        shown: Vec<Vec<u8>>,
+        locked_while_shown: Vec<bool>,
+        leased_while_parsed: Vec<bool>,
+        held_back: Vec<usize>,
+    }
+
+    /// Filter double that drops every `#`.
+    struct HashDropper {
+        seen: Arc<Mutex<Seen>>,
+        is_locked: Box<dyn Fn() -> bool + Send>,
+        is_leased: Box<dyn Fn() -> bool + Send>,
+        changed: bool,
+    }
+
+    impl<T> OutputFilter<T> for HashDropper {
+        fn filter(&mut self, bytes: &[u8], output: &mut Vec<u8>) {
+            let mut seen = self.seen.lock().unwrap();
+            seen.shown.push(bytes.to_vec());
+            seen.locked_while_shown.push((self.is_locked)());
+            output.extend(bytes.iter().copied().filter(|byte| *byte != b'#'));
+        }
+
+        fn parsed(&mut self, _: &mut Term<T>, held_back: usize) -> bool {
+            let mut seen = self.seen.lock().unwrap();
+            seen.held_back.push(held_back);
+            seen.leased_while_parsed.push((self.is_leased)());
+            self.changed
+        }
+    }
+
+    fn drop_hashes<U: EventListener + Send + 'static>(
+        event_loop: &mut EventLoop<FakePty, U>,
+        terminal: &Arc<FairMutex<Term<U>>>,
+        changed: bool,
+    ) -> Arc<Mutex<Seen>> {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let terminal = terminal.clone();
+        let leased_terminal = terminal.clone();
+        event_loop.set_output_filter(Some(Box::new(HashDropper {
+            seen: seen.clone(),
+            // A lease keeps `lock` callers out as surely as the lock itself does.
+            is_locked: Box::new(move || {
+                terminal.is_leased() || terminal.try_lock_unfair().is_none()
+            }),
+            is_leased: Box::new(move || leased_terminal.is_leased()),
+            changed,
+        })));
+        seen
+    }
+
+    fn first_cells<U>(terminal: &FairMutex<Term<U>>, count: usize) -> String {
+        let term = terminal.lock();
+        (0..count)
+            .map(|column| term.grid()[crate::index::Line(0)][crate::index::Column(column)].c)
+            .collect()
+    }
+
+    #[derive(Clone, Default)]
+    struct Wakeups(Arc<Mutex<usize>>);
+
+    impl EventListener for Wakeups {
+        fn send_event(&self, event: Event) {
+            if matches!(event, Event::Wakeup) {
+                *self.0.lock().unwrap() += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn output_filter_rewrites_what_is_parsed_and_leaves_the_tap_alone() {
+        let (mut event_loop, terminal) = event_loop(&[b"a#b", b"#c"]);
+        let seen = drop_hashes(&mut event_loop, &terminal, false);
+        let tapped = Arc::new(Mutex::new(Vec::new()));
+        event_loop.set_output_tap(Some(Box::new({
+            let tapped = tapped.clone();
+            move |bytes| tapped.lock().unwrap().extend_from_slice(bytes)
+        })));
+
+        read_pending_chunks(&mut event_loop, &mut State::default());
+
+        assert_eq!(first_cells(&terminal, 4), "abc ");
+        assert_eq!(*tapped.lock().unwrap(), b"a#b#c");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.shown, [b"a#b".to_vec(), b"#c".to_vec()]);
+        // The second chunk is read after the first was parsed, and still not shown under the lock.
+        assert_eq!(seen.locked_while_shown, [false, false]);
+        // The lease given up for the filter is back before parsing, or `lock` callers could
+        // keep the reader from the terminal for as long as they like.
+        assert_eq!(seen.leased_while_parsed, [true, true]);
+        assert_eq!(seen.held_back, [0, 0]);
+    }
+
+    #[test]
+    fn output_filter_is_shown_each_byte_once_while_the_terminal_is_locked_elsewhere() {
+        let (mut event_loop, terminal) = event_loop(&[b"a#", b"b"]);
+        let seen = drop_hashes(&mut event_loop, &terminal, false);
+        let taps = Arc::new(Mutex::new(Vec::new()));
+        event_loop.set_output_tap(Some(Box::new({
+            let taps = taps.clone();
+            move |bytes| taps.lock().unwrap().push(bytes.to_vec())
+        })));
+
+        // Someone else holds the terminal until the PTY has nothing more to read, so both chunks
+        // are read before either can be parsed.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (released_tx, released_rx) = mpsc::channel();
+        let holder = std::thread::spawn({
+            let terminal = terminal.clone();
+            move || {
+                let guard = terminal.lock_unfair();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                drop(guard);
+                released_tx.send(()).unwrap();
+            }
+        });
+        locked_rx.recv().unwrap();
+        event_loop.pty.on_exhausted = Some(Box::new(move || {
+            release_tx.send(()).unwrap();
+            released_rx.recv().unwrap();
+        }));
+
+        read_pending_chunks(&mut event_loop, &mut State::default());
+        holder.join().unwrap();
+
+        assert_eq!(seen.lock().unwrap().shown, [b"a#".to_vec(), b"b".to_vec()]);
+        assert_eq!(*taps.lock().unwrap(), [b"a#b".to_vec()]);
+        assert_eq!(first_cells(&terminal, 3), "ab ");
+    }
+
+    #[test]
+    fn output_filter_is_told_what_a_synchronized_update_holds_back() {
+        let (mut event_loop, terminal) = event_loop(&[b"\x1b[?2026h#hello"]);
+        let seen = drop_hashes(&mut event_loop, &terminal, false);
+        let mut state = State::default();
+
+        read_pending_chunks(&mut event_loop, &mut state);
+
+        let held_back = state.parser.sync_bytes_count();
+        assert!(held_back > 0);
+        assert_eq!(seen.lock().unwrap().held_back, [held_back]);
+        assert_eq!(first_cells(&terminal, 1), " ");
+
+        // Once the update is given up on, nothing is held back and the filter is told so.
+        event_loop.expire_synchronized_update(&mut state);
+
+        assert_eq!(seen.lock().unwrap().held_back, [held_back, 0]);
+        assert_eq!(first_cells(&terminal, 6), "hello ");
+    }
+
+    #[test]
+    fn output_filter_change_wakes_the_listener_though_nothing_was_parsed() {
+        for (changed, wakeups) in [(true, 1), (false, 0)] {
+            let listener = Wakeups::default();
+            let (mut event_loop, terminal) =
+                event_loop_for(&[b"###"], listener.clone(), listener.clone());
+            let seen = drop_hashes(&mut event_loop, &terminal, changed);
+
+            let mut buf = [0u8; 4096];
+            event_loop
+                .pty_read::<io::Sink>(&mut State::default(), &mut buf, None)
+                .expect("pty_read");
+
+            assert_eq!(seen.lock().unwrap().shown, [b"###".to_vec()]);
+            assert_eq!(*listener.0.lock().unwrap(), wakeups, "changed: {changed}");
+        }
     }
 }
